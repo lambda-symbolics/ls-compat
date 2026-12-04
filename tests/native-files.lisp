@@ -2,6 +2,79 @@
 
 ;;;; -- Native file lifecycle --
 
+(ls-compat::-> tests--open-new-file () t)
+(defun tests--open-new-file ()
+  "Test that exclusive creation preserves native errors and closes descriptors or handles."
+  (let* ((root    (tests--temporary-directory))
+         (target  (merge-pathnames "new" root))
+         (missing (merge-pathnames "absent/new" root)))
+    (declare (ignorable missing))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist target)
+           #+sbcl
+           (flet ((closed-p (handle)
+                    #+win32
+                    (and (zerop (ls-compat.posix::win32--get-file-type handle))
+                         (= 6 (ls-compat.posix::win32--get-last-error)))
+                    #-win32
+                    (handler-case (progn (sb-posix:fstat handle) nil)
+                      (sb-posix:syscall-error (condition)
+                        (= sb-posix:ebadf (sb-posix:syscall-errno condition))))))
+             (let ((handle nil))
+               (with-open-stream (stream (ls-compat.posix:open-new-file target))
+                 (setf handle (sb-sys:fd-stream-fd stream))
+                 (write-byte #xff stream))
+               (tests--check (closed-p handle) "Closing the output stream leaked the handle."))
+             (loop for (path reason codes) in
+                     (list (list target ':exists
+                                 #+win32 '(80 183) #-win32 (list sb-posix:eexist))
+                           (list missing ':missing
+                                 #+win32 '(3) #-win32 (list sb-posix:enoent)))
+                   do (tests--check
+                       (handler-case
+                           (with-open-stream (stream (ls-compat.posix:open-new-file path))
+                             nil)
+                         (file-operation-failed (condition)
+                           (and (eq ':open (ls-compat.posix:file-operation-failed-operation condition))
+                                (eq reason (file-operation-failed-reason condition))
+                                (member (ls-compat.posix:file-operation-failed-code condition) codes)
+                                (equal path (file-error-pathname condition)))))
+                       (format nil "Exclusive creation lost the native ~A error." reason)))
+             (with-open-file (stream target :element-type '(unsigned-byte 8))
+               (tests--check (and (eql #xff (read-byte stream nil nil))
+                                  (null (read-byte stream nil nil)))
+                             "A collision changed the original file."))
+             (let ((path    (merge-pathnames "failed-stream" root))
+                   (failure (make-condition 'simple-error :format-control "Stream construction failed."))
+                   (handle  nil))
+               (tests--check
+                (handler-case
+                     (with-open-stream (stream
+                                        (ls-compat.posix::native--open-new-file
+                                         path (lambda (opened &rest arguments)
+                                                (declare (ignore arguments))
+                                                (setf handle opened)
+                                                (error failure))))
+                       nil)
+                  (error (condition) (eq failure condition)))
+                "Exclusive creation lost the stream construction failure.")
+               (tests--check (and handle (closed-p handle))
+                             "Stream construction failure leaked the handle.")
+               (tests--check (probe-file path)
+                             "Stream construction failure removed the new file.")))
+           #-sbcl
+           (tests--check
+            (and (handler-case
+                     (with-open-stream (stream (ls-compat.posix:open-new-file target))
+                       nil)
+                   (unsupported-operation (condition)
+                     (eq 'ls-compat.posix:open-new-file (unsupported-operation-name condition))))
+                 (not (probe-file target)))
+            "An unsupported backend did not report exclusive creation as unavailable.")
+           nil)
+      (uiop:delete-directory-tree root :validate t :if-does-not-exist ':ignore))))
+
 (ls-compat::-> tests--native-files () t)
 (defun tests--native-files ()
   "Check private creation, exact replacement/deletion, validation and dot trees."

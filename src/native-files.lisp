@@ -14,6 +14,60 @@
   (sb-alien:define-alien-routine ("CreateDirectoryW" win32--create-directory) sb-alien:int
     (pathname win32--wide-string) (security (* t))))
 
+#+(and sbcl win32)
+(defparameter *win32-generic-write* #x40000000
+  "GENERIC_WRITE.")
+
+#+(and sbcl win32)
+(defparameter *win32-create-new* 1
+  "CREATE_NEW.")
+
+#+sbcl
+(ls-compat::-> native--open-new-file (pathname-designator function) stream)
+#+sbcl
+(defun native--open-new-file (pathname make-stream)
+  "Create PATHNAME exclusively and pass the new descriptor or handle to MAKE-STREAM.
+
+MAKE-STREAM takes ownership of that resource if it returns a stream. Otherwise
+close the resource and leave the new file in place."
+  (let* ((path   (pathname pathname))
+         (native #+win32 (win32--native path)
+                 #-win32 (posix--native-namestring path))
+         (handle #+win32
+                 (let ((handle (win32--create-file native *win32-generic-write*
+                                                   *win32-share-all* nil *win32-create-new*
+                                                   *win32-file-attribute-normal* 0)))
+                   (when (= handle *win32-invalid-handle*)
+                     (win32--operation-failure ':open path (win32--get-last-error)))
+                   handle)
+                 #-win32
+                 (handler-case
+                     (sb-posix:open native (logior sb-posix:o-wronly sb-posix:o-creat
+                                                  sb-posix:o-excl) #o666)
+                   (sb-posix:syscall-error (condition)
+                     (posix--operation-failure ':open path condition)))))
+    (unwind-protect
+         (prog1 (funcall make-stream handle :output t :element-type '(unsigned-byte 8)
+                        :file native :pathname path :auto-close t)
+           (setf handle nil))
+      (when handle
+        #+win32 (win32--close-handle handle)
+        #-win32 (sb-posix:close handle)))))
+
+(ls-compat::-> open-new-file (pathname-designator) stream)
+(defun open-new-file (pathname)
+  "Create PATHNAME exclusively and return an open binary output stream.
+
+On POSIX, the file is created with mode #o666 subject to the umask.
+On Windows, the file is opened for shared reading, writing and deletion.
+Native open failures signal FILE-OPERATION-FAILED with operation :OPEN.
+If stream construction fails, the descriptor or handle is closed. The file is
+not removed. If a stream is returned, the caller must close it.
+Signal LS-COMPAT:UNSUPPORTED-OPERATION if no native backend is available."
+  (declare (ignorable pathname))
+  #+sbcl (native--open-new-file pathname #'sb-sys:make-fd-stream)
+  #-sbcl (posix--unsupported 'open-new-file))
+
 (ls-compat::-> remove-file (pathname-designator) null)
 (defun remove-file (pathname)
   "Unlink the exact native PATHNAME, signaling FILE-OPERATION-FAILED on failure.

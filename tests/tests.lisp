@@ -823,6 +823,7 @@
                     tests--finite-floats
                     tests--timeout-signals-condition))
       (tests--run-case test))
+    (tests--run-case 'tests--open-new-file)
     (when (tests--posix-supported-p)
       (dolist (test '(tests--process-observation
                       tests--environment-mutation

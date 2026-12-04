@@ -35,6 +35,7 @@
            #:signal-process-group
            #:make-directory-exclusively
            #:make-temporary-directory
+           #:open-new-file
            #:remove-file
            #:replace-file
            #:delete-directory-tree
