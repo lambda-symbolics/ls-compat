@@ -160,7 +160,12 @@ FILE-NOT-UTF-8. Opening failures propagate from OPEN-REGULAR-FILE."
   "Publish TEMPORARY at TARGET according to IF-EXISTS."
   (ecase if-exists
     (:replace
-     (uiop:rename-file-overwriting-target temporary target))
+     ;; RENAME-FILE merges a missing type from TEMPORARY ("tmp").
+     (uiop:rename-file-overwriting-target
+      temporary
+      (if (pathname-type target)
+          target
+          (make-pathname :type uiop:*unspecific-pathname-type* :defaults target))))
     (:error
      (ls-compat.posix:link-file temporary target)))
   target)
