@@ -134,19 +134,27 @@ while inspecting a non-finite value count as false."
 (defun call-with-timeout (seconds thunk)
   "Call THUNK with a deadline of SECONDS.
 
-NIL disables the deadline. SBCL interrupts the current thread. CCL runs THUNK
-in a worker process and terminates that process when the deadline expires.
+NIL disables the deadline. Zero expires before THUNK runs. SBCL interrupts
+this thread. CCL terminates the worker process when its deadline expires.
 Other implementations signal UNSUPPORTED-OPERATION rather than ignoring the
 deadline."
   (check-type seconds timeout-seconds)
+  (when (and seconds (zerop seconds))
+    (error 'timeout-expired :seconds seconds))
   (if (null seconds)
       (funcall thunk)
       #+sbcl
-      (handler-case
-          (sb-ext:with-timeout seconds
-            (funcall thunk))
-        (sb-ext:timeout ()
-          (error 'timeout-expired :seconds seconds)))
+      ;; The timer runs on this thread. Unwind to its own call before
+      ;; signaling so a nested deadline cannot intercept this expiration.
+      (progn
+        (block expired
+          (let ((timer (sb-ext:make-timer (lambda () (return-from expired)))))
+            (unwind-protect
+                 (progn
+                   (sb-ext:schedule-timer timer seconds)
+                   (return-from call-with-timeout (funcall thunk)))
+              (sb-ext:unschedule-timer timer))))
+        (error 'timeout-expired :seconds seconds))
       #+ccl
       (let ((semaphore (ccl:make-semaphore))
             (values nil)

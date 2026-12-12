@@ -72,6 +72,30 @@
 (ls-compat::-> tests--timeout-signals-condition () t)
 (defun tests--timeout-signals-condition ()
   "Check that a deadline expires or declares the capability unsupported."
+  (let ((ran-p nil))
+    (tests--check (handler-case (with-timeout 0 (setf ran-p t) nil)
+                    (timeout-expired (condition)
+                      (zerop (ls-compat:timeout-expired-seconds condition))))
+                  "Zero did not signal an immediate expiration.")
+    (tests--check (not ran-p) "A zero-budget body ran."))
+  #+sbcl
+  (progn
+    (dolist (duration '(nil 5))
+      (tests--check (equal '(1 2) (multiple-value-list (with-timeout duration (values 1 2))))
+                    "A completed timeout lost body values."))
+    (flet ((expired (outer inner)
+             "Report which deadline fired and which handler saw it."
+             (handler-case
+                 (with-timeout outer
+                   (handler-case (with-timeout inner (sleep 1))
+                     (timeout-expired (condition)
+                       (list :inner (ls-compat:timeout-expired-seconds condition)))))
+               (timeout-expired (condition)
+                 (list :outer (ls-compat:timeout-expired-seconds condition))))))
+      (tests--check (equal '(:outer 0.02) (expired 0.02 5))
+                    "The inner handler intercepted the outer deadline.")
+      (tests--check (equal '(:inner 0.02) (expired 5 0.02))
+                    "The inner deadline did not expire independently.")))
   (handler-case
       (progn
         (with-timeout 0.01
