@@ -398,7 +398,8 @@ volume for hard links. The POSIX system currently supports SBCL."
 IDENTITY names the object on its volume and compares with EQUAL. It is a
 device and inode pair on POSIX and a volume serial number and file index pair
 on Windows.
-The times are in host units and compare only for equality. OWNED-P reports
+The times are in host units and compare only for equality. Changes within one
+filesystem timestamp tick cannot be distinguished by time. OWNED-P reports
 that the current user owns the object, PRIVATE-P that it is owned and no other
 user may access it, and READ-ONLY-P that the owner may not write its content.
 Windows judges ownership and privacy from the access control list and reports
@@ -471,7 +472,7 @@ classifies an operation-specific error instead of the generic errno mapping."
            :code      errno)))
 
 #+(and sbcl (not win32))
-(defun posix--stat-information (stat)
+(defun posix--stat-information (stat &optional (mtime-ns 0) (ctime-ns 0))
   "Return the FILE-INFORMATION described by SB-POSIX STAT."
   (let* ((mode    (sb-posix:stat-mode stat))
          (owned-p (= (sb-posix:stat-uid stat) (sb-posix:getuid))))
@@ -489,12 +490,46 @@ classifies an operation-specific error instead of the generic errno mapping."
         ':other))
      (cons (sb-posix:stat-dev stat) (sb-posix:stat-ino stat))
      (sb-posix:stat-size stat)
-     (sb-posix:stat-mtime stat)
-     (sb-posix:stat-ctime stat)
+     (+ (* 1000000000 (sb-posix:stat-mtime stat)) mtime-ns)
+     (+ (* 1000000000 (sb-posix:stat-ctime stat)) ctime-ns)
      owned-p
      (and owned-p (zerop (logand mode #o077)))
      (zerop (logand mode #o200)))))
 
+;; SB-POSIX drops tv_nsec when converting its native buffer. On LP64
+;; Linux and BSD each timespec holds two 64-bit words. Use SBCL's own
+;; large-file wrappers and generated offsets, never a fixed stat layout.
+#+(and sbcl 64-bit (or linux darwin freebsd netbsd openbsd))
+(defparameter *posix--native-timespec-p*
+  (and (= 16 (- sb-posix::offset-of-alien-stat-ctime sb-posix::offset-of-alien-stat-mtime))
+       (<= (+ sb-posix::offset-of-alien-stat-ctime 16) sb-posix::size-of-alien-stat)
+       (every #'sb-sys:find-foreign-symbol-address
+              '("fstat_largefile" "stat_largefile" "lstat_largefile")))
+  "Whether the native stat wrappers and timespec layout are available.")
+
+#+(and sbcl (not win32))
+(defun posix--observe (operation target)
+  "Observe TARGET once, retaining native timespec precision where available."
+  #+(and 64-bit (or linux darwin freebsd netbsd openbsd))
+  (when *posix--native-timespec-p*
+    (sb-posix::with-alien-stat buffer ()
+      (macrolet ((observe (name type)
+                   "Call the SBCL wrapper selected by NAME."
+                   `(sb-alien:alien-funcall
+                     (sb-alien:extern-alien ,name (function sb-alien:int ,type (* t)))
+                     target buffer)))
+        (when (minusp (ecase operation
+                        (sb-posix:fstat (observe "fstat_largefile" sb-alien:int))
+                        (sb-posix:stat (observe "stat_largefile" sb-alien:c-string))
+                        (sb-posix:lstat (observe "lstat_largefile" sb-alien:c-string))))
+          (sb-posix:syscall-error operation)))
+      (let ((address (sb-alien:alien-sap buffer)))
+        (return-from posix--observe
+          (posix--stat-information
+           (sb-posix::alien-to-stat buffer)
+           (sb-sys:sap-ref-64 address (+ 8 sb-posix::offset-of-alien-stat-mtime))
+           (sb-sys:sap-ref-64 address (+ 8 sb-posix::offset-of-alien-stat-ctime)))))))
+  (posix--stat-information (funcall operation target)))
 (ls-compat::-> file-information (pathname-designator &key (:follow-links-p boolean))
   file-information)
 (defun file-information (pathname &key follow-links-p)
@@ -508,10 +543,8 @@ inspected. The POSIX system currently supports SBCL."
   (win32--file-information pathname follow-links-p)
   #+(and sbcl (not win32))
   (handler-case
-      (posix--stat-information
-       (if follow-links-p
-           (sb-posix:stat (posix--native-namestring pathname))
-           (sb-posix:lstat (posix--native-namestring pathname))))
+      (posix--observe (if follow-links-p 'sb-posix:stat 'sb-posix:lstat)
+                      (posix--native-namestring pathname))
     (sb-posix:syscall-error (condition)
       (posix--operation-failure ':inspect pathname condition)))
   #-sbcl
@@ -528,7 +561,7 @@ POSIX system currently supports SBCL."
   (win32--stream-file-information stream)
   #+(and sbcl (not win32))
   (handler-case
-      (posix--stat-information (sb-posix:fstat (sb-sys:fd-stream-fd stream)))
+      (posix--observe 'sb-posix:fstat (sb-sys:fd-stream-fd stream))
     (sb-posix:syscall-error (condition)
       (posix--operation-failure ':inspect (or (pathname stream) "") condition)))
   #-sbcl
@@ -575,7 +608,7 @@ currently supports SBCL."
     (unwind-protect
          (let ((information
                  (handler-case
-                     (posix--stat-information (sb-posix:fstat descriptor))
+                    (posix--observe 'sb-posix:fstat descriptor)
                    (sb-posix:syscall-error (condition)
                      (posix--operation-failure ':open pathname condition)))))
            (unless (eq (file-information-kind information) ':file)

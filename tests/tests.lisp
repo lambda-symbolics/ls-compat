@@ -497,6 +497,21 @@
            (tests--check (handler-case (progn (read-file-text file :maximum-octets 4) nil)
                            (file-too-large () t))
                          "An oversized file did not signal FILE-TOO-LARGE.")
+           #+(and sbcl linux 64-bit)
+           (progn
+             (publish-file file "abc")
+             (tests--check
+              (handler-case
+                  (progn
+                    (read-file-text file :validation-function
+                                    (lambda ()
+                                      (sleep 0.02)
+                                      (with-open-file (out file :direction :output
+                                                                :if-exists :overwrite)
+                                        (write-string "xyz" out))))
+                    nil)
+                (file-changed () t))
+              "An in-place rewrite with the same length escaped detection."))
            (tests--check (handler-case
                              (progn
                                (read-file-text file :validation-function
