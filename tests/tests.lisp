@@ -300,6 +300,13 @@
 (ls-compat::-> tests--descendant-processes () t)
 (defun tests--descendant-processes ()
   "Check a launched child appears among this process's descendants."
+  (let ((snapshot '((2 . 1) (3 . 1) (4 . 3) (4 . 3) (1 . 4) (5 . 5))))
+    (tests--check (equal '(4 2 3) (ls-compat.posix::posix--descendants 1 snapshot))
+                  "A cyclic snapshot duplicated or misordered descendants."))
+  (let ((chain (loop for pid from 2 to 10001 collect (cons pid (1- pid)))))
+    (tests--check (equal (loop for pid downfrom 10001 to 2 collect pid)
+                         (ls-compat.posix::posix--descendants 1 chain))
+                  "A deep process chain was not returned deepest first."))
   (let ((child (uiop:launch-program '("sleep" "30") :output nil :error-output nil)))
     (unwind-protect
          (let ((pid (uiop:process-info-pid child)))

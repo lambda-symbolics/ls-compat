@@ -252,6 +252,27 @@ process object instead."
   #-(and sbcl (not win32))
   (posix--unsupported 'signal-process))
 
+(ls-compat::-> posix--descendants ((integer 1 *) list) list)
+(defun posix--descendants (process-id pairs)
+  "Index PID/parent PAIRS once and collect descendants in reverse breadth order."
+  (let ((children (make-hash-table))
+        (seen     (make-hash-table))
+        (level    (list process-id))
+        (result   nil))
+    (loop for (pid . parent) in pairs
+          do (push pid (gethash parent children)))
+    (setf (gethash process-id seen) t)
+    (loop while level
+          do (let ((next nil))
+               (dolist (parent level)
+                 (dolist (pid (gethash parent children))
+                   (unless (gethash pid seen)
+                     (setf (gethash pid seen) t)
+                     (push pid next)
+                     (push pid result))))
+               (setf level next)))
+    result))
+
 (ls-compat::-> descendant-process-ids ((integer 1 *)) list)
 (defun descendant-process-ids (process-id)
   "Return the live descendants of PROCESS-ID, deepest first, as a best-effort snapshot.
@@ -275,12 +296,7 @@ a host without ps yields NIL. Each identifier appears once."
                                       (parse-integer (second fields)))))
             (error ()
               nil))))
-    (labels ((descendants (parent)
-               "Return PARENT's recursive descendants with children before parents."
-               (loop for (pid . parent-pid) in pairs
-                     when (and (= parent-pid parent) (/= pid parent))
-                       append (append (descendants pid) (list pid)))))
-      (remove-duplicates (descendants process-id) :test #'=))))
+    (posix--descendants process-id pairs)))
 
 
 ;;;; -- Filesystem modes --
