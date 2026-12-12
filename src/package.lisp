@@ -3,10 +3,13 @@
   (:documentation "The Lambda Symbolics grab bag compatibility/utility library. At the moment, mostly UTF-8 conversion, float checks, and timeouts that behave similarly on every supported implementation.")
   (:export #:utf8-string-to-octets
            #:utf8-octets-to-string
+           #:utf8-string-length
+           #:utf8-string-prefix-end
            #:utf8-conversion-failed
            #:utf8-conversion-failed-direction
            #:utf8-conversion-failed-cause
            #:finite-float-p
+           #:internal-real-time-seconds
            #:call-with-timeout
            #:with-timeout
            #:timeout-expired
@@ -19,13 +22,27 @@
   (:documentation "Process, file mode, file information, and path operations for POSIX hosts, with a Win32 backend on SBCL.")
   (:export #:current-process-id
            #:process-state
+           #:process-resident-bytes
+           #:process-parent-snapshot
+           #:set-environment-variable
+           #:environment-update-failed
+           #:environment-update-failed-code
+           #:executable-path-p
            #:process-alive-p
            #:process-groups-supported-p
            #:process-group-id
            #:process-group-alive-p
            #:signal-process-group
            #:make-directory-exclusively
+           #:make-temporary-directory
+           #:open-new-file
+           #:remove-file
+           #:replace-file
+           #:delete-directory-tree
            #:file-mode
+           #:file-permissions
+           #:copy-file-permissions
+           #:set-file-times
            #:link-file
            #:link-target-exists
            #:link-failed
@@ -66,10 +83,19 @@
 
 (defpackage #:ls-compat.files
   (:use #:cl)
-  (:documentation "Atomic file publication through temporary siblings, and bounded UTF-8 file reading.")
+  (:documentation "Atomic file publication through temporary siblings and bounded file reads.")
   (:export #:publish-pathname
            #:publish-file
            #:read-file-text
+           #:read-stable-file-octets
+           #:confined-path-inspect
+           #:confined-path-root-policy
+           #:confined-path-inspection
+           #:confined-path-inspection-status
+           #:confined-path-inspection-pathname
+           #:confined-path-inspection-components
+           #:confined-path-inspection-failure-pathname
+           #:confined-path-inspection-message
            #:file-too-large
            #:file-too-large-size
            #:file-too-large-limit

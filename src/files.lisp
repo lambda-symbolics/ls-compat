@@ -14,6 +14,101 @@
   "What publication does when the target already exists."
   '(member :replace :error))
 
+(deftype confined-path-root-policy ()
+  "Whether CONFINED-PATH-INSPECT includes ROOT in its traversal."
+  '(member :below-root :root-inclusive))
+
+(defstruct (confined-path-inspection
+            (:constructor make-confined-path-inspection
+                (status pathname components failure-pathname message)))
+  "The result of inspecting a literal path without following links."
+  (status :failed :type keyword)
+  (pathname nil :type pathname)
+  (components nil :type list)
+  (failure-pathname nil :type (or null pathname))
+  (message nil :type (or null string)))
+
+
+;;;; -- Confined path inspection --
+
+(ls-compat::-> confined-path-inspect
+  (pathname-designator pathname-designator &key (:root-policy confined-path-root-policy))
+  confined-path-inspection)
+(defun confined-path-inspect (pathname root &key (root-policy :below-root))
+  "Inspect an absolute literal PATHNAME at or below absolute directory ROOT.
+
+The status is :DIRECTORY or :FILE on success, :MISSING on absence, :NOT-DIRECTORY
+when traversal reaches a non-directory, :SYMBOLIC-LINK or :SPECIAL when that
+kind of object is encountered, or :FAILED for an invalid or uninspectable path.
+The result names the first failing prefix. ROOT-POLICY :ROOT-INCLUSIVE checks
+ROOT itself; :BELOW-ROOT assumes it is a trusted directory. Both assume the
+ancestors of ROOT are trusted. This is an observation, not an open, an
+authorization decision, or a guarantee against concurrent path replacement."
+  (check-type root-policy confined-path-root-policy)
+  (let* ((pathname (if (stringp pathname) (uiop:parse-native-namestring pathname) pathname))
+         (root     (uiop:ensure-directory-pathname
+                    (if (stringp root) (uiop:parse-native-namestring root) root)))
+         (relative (and (uiop:absolute-pathname-p pathname)
+                        (uiop:absolute-pathname-p root)
+                        (uiop:enough-pathname pathname root))))
+    (unless (and relative (not (uiop:absolute-pathname-p relative))
+                 (not (wild-pathname-p relative)))
+      (return-from confined-path-inspect
+        (make-confined-path-inspection
+         :failed pathname nil pathname "Path is not literal and below the trusted root.")))
+    (let* ((file       (uiop:native-namestring
+                        (make-pathname :host nil :device nil :directory nil :defaults relative)))
+           (components (append (rest (pathname-directory relative))
+                               (unless (string= file "") (list file))))
+           (prefix     (uiop:native-namestring root))
+           (windows-p  (uiop:os-windows-p))
+           (separator  (if windows-p "\\" "/"))
+           (last-kind  :directory))
+      (unless (and (not (wild-pathname-p root))
+                   (every (lambda (component)
+                            (and (stringp component) (plusp (length component))
+                                 (not (member component '("." "..") :test #'string=))
+                                 (not (find #\/ component)) (not (find #\Null component))
+                                 (or (not windows-p) (not (find #\\ component)))))
+                          (append (rest (pathname-directory root)) components)))
+        (return-from confined-path-inspect
+          (make-confined-path-inspection
+           :failed pathname nil pathname "Path has a nonliteral component.")))
+      (labels ((fail (status path message)
+                 (return-from confined-path-inspect
+                   (make-confined-path-inspection status pathname components path message)))
+
+               (inspect-prefix (path needs-directory-p)
+                 (handler-case
+                     (setf last-kind
+                           (ls-compat.posix:file-information-kind
+                            (ls-compat.posix:file-information path :follow-links-p nil)))
+                   (ls-compat.posix:file-operation-failed (condition)
+                     (let ((reason (ls-compat.posix:file-operation-failed-reason condition)))
+                       (fail (if (member reason '(:missing :not-directory :symbolic-link))
+                                 reason
+                                 :failed)
+                             path (ls-compat.posix:file-operation-failed-message condition)))))
+                 (cond
+                   ((eq last-kind :symbolic-link)
+                    (fail :symbolic-link path "A symbolic link is not permitted."))
+                   ((not (member last-kind '(:file :directory)))
+                    (fail :special path "A special file is not permitted."))
+                   ((and needs-directory-p (not (eq last-kind :directory)))
+                    (fail :not-directory path "A path component is not a directory.")))))
+        (when (eq root-policy :root-inclusive)
+          ;; A trailing separator can make lstat follow a directory symlink.
+          (inspect-prefix (if (rest (pathname-directory root))
+                              (uiop:parse-native-namestring (subseq prefix 0 (1- (length prefix))))
+                              root)
+                          t))
+        (loop for remaining on components
+              do (setf prefix (concatenate 'string prefix (first remaining)))
+                 (inspect-prefix (uiop:parse-native-namestring prefix)
+                                 (or (rest remaining) (uiop:directory-pathname-p pathname)))
+                 (setf prefix (concatenate 'string prefix separator))))
+      (make-confined-path-inspection last-kind pathname components nil nil))))
+
 
 ;;;; -- Conditions --
 
@@ -33,14 +128,14 @@
                      (file-error-pathname condition)
                      (file-too-large-size condition)
                      (file-too-large-limit condition))))
-  (:documentation "READ-FILE-TEXT found a file larger than its limit."))
+  (:documentation "A bounded read found a file larger than its limit."))
 
 (define-condition file-changed (file-error)
   ()
   (:report (lambda (condition stream)
              (format stream "~A changed while it was being read."
                      (file-error-pathname condition))))
-  (:documentation "READ-FILE-TEXT saw the path or the opened file change during the read."))
+  (:documentation "A bounded read saw the path or the opened file change."))
 
 (define-condition file-not-utf-8 (file-error)
   ()
@@ -63,6 +158,47 @@
 
 
 ;;;; -- Bounded reading --
+
+(ls-compat::-> read-stable-file-octets
+  (pathname-designator
+   &key (:maximum-octets (integer 0))
+        (:validation-function (or null function)))
+  (vector (unsigned-byte 8)))
+(defun read-stable-file-octets (pathname &key (maximum-octets most-positive-fixnum) validation-function)
+  "Read the complete octets of regular file PATHNAME without following its final link.
+
+After opening, run VALIDATION-FUNCTION when supplied, then check the opened
+size against MAXIMUM-OCTETS. The stream must yield exactly that size and EOF.
+Finally, PATHNAME must still name the same object and size without following
+its final link. Signal FILE-TOO-LARGE or FILE-CHANGED on failed checks."
+  (let ((path   (pathname pathname))
+        (stream nil))
+    (unwind-protect
+         (multiple-value-bind (opened information)
+             (ls-compat.posix:open-regular-file path :follow-links-p nil)
+           (setf stream opened)
+           (when validation-function
+             (funcall validation-function))
+           (let ((size (ls-compat.posix:file-information-size information)))
+             (when (> size maximum-octets)
+               (error 'file-too-large :pathname path :size size :limit maximum-octets))
+             (let ((octets (make-array size :element-type '(unsigned-byte 8))))
+               (unless (= (read-sequence octets stream) size)
+                 (error 'file-changed :pathname path))
+               (unless (eq (read-byte stream nil :eof) :eof)
+                 (error 'file-changed :pathname path))
+               (let ((current (handler-case
+                                  (ls-compat.posix:file-information
+                                   path :follow-links-p nil)
+                                (ls-compat.posix:file-operation-failed () nil))))
+                 (unless (and current
+                              (ls-compat.posix:file-information-same-object-p
+                               information current)
+                              (= size (ls-compat.posix:file-information-size current)))
+                   (error 'file-changed :pathname path)))
+               octets)))
+      (when stream
+        (close stream)))))
 
 (ls-compat::-> read-file-text
   (pathname-designator

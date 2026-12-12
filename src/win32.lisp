@@ -13,6 +13,9 @@
 (sb-alien:define-alien-routine ("GetLastError" win32--get-last-error)
     (sb-alien:unsigned 32))
 
+(sb-alien:define-alien-routine ("SetLastError" win32--set-last-error) sb-alien:void
+  (code (sb-alien:unsigned 32)))
+
 (sb-alien:define-alien-routine ("CloseHandle" win32--close-handle)
     sb-alien:int
   (handle (sb-alien:signed 64)))
@@ -27,6 +30,151 @@
     sb-alien:int
   (handle (sb-alien:signed 64))
   (code (* (sb-alien:unsigned 32))))
+
+(sb-alien:define-alien-type win32--process-memory-counters
+    (sb-alien:struct win32--process-memory-counters
+      (size (sb-alien:unsigned 32))
+      (page-fault-count (sb-alien:unsigned 32))
+      (peak-working-set-size (sb-alien:unsigned 64))
+      (working-set-size (sb-alien:unsigned 64))
+      (quota-peak-paged-pool-usage (sb-alien:unsigned 64))
+      (quota-paged-pool-usage (sb-alien:unsigned 64))
+      (quota-peak-non-paged-pool-usage (sb-alien:unsigned 64))
+      (quota-non-paged-pool-usage (sb-alien:unsigned 64))
+      (pagefile-usage (sb-alien:unsigned 64))
+      (peak-pagefile-usage (sb-alien:unsigned 64))))
+
+(sb-alien:define-alien-type win32--process-entry
+    (sb-alien:struct win32--process-entry
+      (size (sb-alien:unsigned 32))
+      (usage (sb-alien:unsigned 32))
+      (process-id (sb-alien:unsigned 32))
+      (default-heap-id (sb-alien:unsigned 64))
+      (module-id (sb-alien:unsigned 32))
+      (threads (sb-alien:unsigned 32))
+      (parent-process-id (sb-alien:unsigned 32))
+      (priority-base (sb-alien:signed 32))
+      (flags (sb-alien:unsigned 32))
+      (executable (array (sb-alien:unsigned 16) 260))))
+
+(sb-alien:define-alien-routine ("K32GetProcessMemoryInfo" win32--get-process-memory-info) sb-alien:int
+  (handle (sb-alien:signed 64))
+  (counters (* win32--process-memory-counters))
+  (size (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("CreateToolhelp32Snapshot" win32--create-process-snapshot)
+    (sb-alien:signed 64)
+  (flags (sb-alien:unsigned 32))
+  (process-id (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("Process32FirstW" win32--process-first) sb-alien:int
+  (handle (sb-alien:signed 64))
+  (entry (* win32--process-entry)))
+
+(sb-alien:define-alien-routine ("Process32NextW" win32--process-next) sb-alien:int
+  (handle (sb-alien:signed 64))
+  (entry (* win32--process-entry)))
+
+(sb-alien:define-alien-routine ("GetEnvironmentVariableW" win32--get-environment-variable)
+    (sb-alien:unsigned 32)
+  (name win32--wide-string)
+  (buffer (* t))
+  (size (sb-alien:unsigned 32)))
+
+(sb-alien:define-alien-routine ("SetEnvironmentVariableW" win32--set-environment-variable) sb-alien:int
+  (name win32--wide-string)
+  (value win32--wide-string))
+
+(sb-alien:define-alien-routine ("_wputenv" win32--wputenv) sb-alien:int
+  (entry win32--wide-string))
+
+(ls-compat::-> win32--process-resident-bytes (t) (or null (integer 0 *)))
+(defun win32--process-resident-bytes (process-id)
+  "Return WorkingSetSize in bytes, or NIL if PROCESS-ID cannot be queried."
+  (when (typep process-id '(integer 1 #xffffffff))
+    (let ((handle (win32--open-process #x1000 0 process-id)))
+      (unless (zerop handle)
+        (unwind-protect
+             (sb-alien:with-alien ((counters win32--process-memory-counters))
+               (let ((size (sb-alien:alien-size win32--process-memory-counters :bytes)))
+                 (setf (sb-alien:slot counters 'size) size)
+                 (unless (zerop (win32--get-process-memory-info
+                                 handle (sb-alien:addr counters) size))
+                   (sb-alien:slot counters 'working-set-size))))
+          (win32--close-handle handle))))))
+
+(ls-compat::-> win32--process-parent-snapshot () (values list boolean))
+(defun win32--process-parent-snapshot ()
+  "Return all Toolhelp PID/PPID rows, or NIL and NIL on enumeration failure."
+  (let ((handle (win32--create-process-snapshot #x2 0)))
+    (if (= handle -1)
+        (values nil nil)
+        (unwind-protect
+             (sb-alien:with-alien ((entry win32--process-entry))
+               (setf (sb-alien:slot entry 'size)
+                     (sb-alien:alien-size win32--process-entry :bytes))
+               (let ((parents nil))
+                 (if (zerop (win32--process-first handle (sb-alien:addr entry)))
+                     (values nil (= (win32--get-last-error) 18))
+                     (loop
+                       (push (cons (sb-alien:slot entry 'process-id)
+                                   (sb-alien:slot entry 'parent-process-id))
+                             parents)
+                       (when (zerop (win32--process-next handle (sb-alien:addr entry)))
+                         (return (if (= (win32--get-last-error) 18)
+                                     (values (nreverse parents) t)
+                                     (values nil nil))))))))
+          (win32--close-handle handle)))))
+
+(defparameter *win32-error-environment-variable-not-found* 203
+  "ERROR_ENVVAR_NOT_FOUND.")
+
+(define-condition win32--environment-read-failed (error)
+  ((name :initarg :name :reader win32--environment-read-failed-name
+         :documentation "The environment variable that could not be read.")
+   (code :initarg :code :reader win32--environment-read-failed-code
+         :documentation "The native error code for the failing read."))
+  (:report (lambda (condition stream)
+             (format stream "Could not read process environment variable ~A (Windows error ~D)."
+                     (win32--environment-read-failed-name condition)
+                     (win32--environment-read-failed-code condition))))
+  (:documentation "The native Windows environment read did not return a value or absence."))
+
+(ls-compat::-> win32--process-environment-variable (string) (or null string))
+(defun win32--process-environment-variable (name)
+  "Read NAME from the process environment, preserving an explicitly empty value."
+  (sb-alien:with-alien ((buffer (sb-alien:array (sb-alien:unsigned 16) 32768)))
+    (let ((address (sb-alien:alien-sap buffer)))
+      ;; A successful empty read can leave the thread's last error unchanged.
+      (win32--set-last-error 0)
+      (let ((size (win32--get-environment-variable name address 32768)))
+        (cond
+          ((zerop size)
+           (let ((code (win32--get-last-error)))
+             (cond
+               ((zerop code)
+                "")
+               ((= code *win32-error-environment-variable-not-found*)
+                nil)
+               (t
+                (error 'win32--environment-read-failed :name name :code code)))))
+          ((>= size 32768)
+           (error 'win32--environment-read-failed :name name :code 122))
+          (t
+           (let ((octets (make-array (* 2 size) :element-type '(unsigned-byte 8))))
+             (dotimes (index (length octets))
+               (setf (aref octets index) (sb-sys:sap-ref-8 address index)))
+             (sb-ext:octets-to-string octets :external-format ':utf-16le))))))))
+
+(ls-compat::-> win32--set-process-environment-variable (string (or null string)) null)
+(defun win32--set-process-environment-variable (name value)
+  "Update the CRT copy, then write the authoritative OS environment block."
+  (win32--wputenv (format nil "~A=~A" name (or value "")))
+  (when (zerop (win32--set-environment-variable name value))
+    (let ((code (win32--get-last-error)))
+      (unless (and (null value) (= code *win32-error-environment-variable-not-found*))
+        (error 'environment-update-failed :code code))))
+  nil)
 
 (sb-alien:define-alien-routine ("CreateHardLinkW" win32--create-hard-link)
     sb-alien:int
@@ -121,6 +269,13 @@
   (disposition (sb-alien:unsigned 32))
   (flags (sb-alien:unsigned 32))
   (template (sb-alien:signed 64)))
+
+(sb-alien:define-alien-routine ("SetFileTime" win32--set-file-time)
+  sb-alien:int
+  (handle (sb-alien:signed 64))
+  (creation-time (* t))
+  (last-access-time (* t))
+  (last-write-time (* t)))
 
 (sb-alien:define-alien-routine ("GetFileInformationByHandle"
                                 win32--get-file-information-by-handle)
@@ -596,6 +751,65 @@ would carry an empty list and deny everyone, its creator included."
     (win32--clear-read-only-attribute pathname native attributes)
     mode))
 
+(ls-compat::-> win32--file-permissions (pathname-designator) cons)
+(defun win32--file-permissions (pathname)
+  "Return PATHNAME's ACL-derived mode and independent read-only state."
+  (let* ((native     (win32--native pathname))
+         (attributes (win32--attributes pathname native)))
+    (list (win32--file-mode pathname)
+          (not (zerop (logand attributes *win32-file-attribute-readonly*))))))
+
+(ls-compat::-> win32--set-file-permissions (pathname-designator cons) cons)
+(defun win32--set-file-permissions (pathname permissions)
+  "Restore ACL-derived mode and the independent read-only attribute."
+  (destructuring-bind (mode read-only-p) permissions
+    (check-type mode (integer 0 #o777))
+    (check-type read-only-p boolean)
+    (win32--set-file-mode pathname mode)
+    (let* ((native     (win32--native pathname))
+           (attributes (win32--attributes pathname native))
+           (updated    (if read-only-p
+                            (logior attributes *win32-file-attribute-readonly*)
+                            (logandc2 attributes *win32-file-attribute-readonly*))))
+      (unless (= updated attributes)
+        (when (zerop (win32--set-file-attributes native updated))
+          (win32--security-failure pathname "SetFileAttributesW" (win32--get-last-error)))))
+    permissions))
+
+(ls-compat::-> win32--copy-file-permissions (pathname-designator pathname-designator) null)
+(defun win32--copy-file-permissions (source target)
+  "Copy SOURCE's ACL-derived mode without copying its read-only attribute."
+  (win32--set-file-mode target (win32--file-mode source))
+  nil)
+
+(defparameter *win32-file-write-attributes* #x100
+  "FILE_WRITE_ATTRIBUTES, required by SetFileTime.")
+
+(defparameter *win32-filetime-epoch-offset* 9435484800
+  "Seconds from the FILETIME epoch of 1601 to the universal-time epoch of 1900.")
+
+(ls-compat::-> win32--set-file-times (pathname-designator integer) null)
+(defun win32--set-file-times (pathname universal-time)
+  "Set PATHNAME's access and modification times, clamping before the FILETIME epoch."
+  (let ((filetime (* (max 0 (+ universal-time *win32-filetime-epoch-offset*)) 10000000)))
+    (sb-alien:with-alien ((access-time (sb-alien:unsigned 64))
+                          (write-time  (sb-alien:unsigned 64)))
+      (setf access-time filetime
+            write-time  filetime)
+      (let ((handle (win32--create-file (win32--native pathname)
+                                        *win32-file-write-attributes*
+                                        *win32-share-all* nil *win32-open-existing*
+                                        *win32-file-flag-backup-semantics* 0)))
+        (when (= handle *win32-invalid-handle*)
+          (win32--operation-failure ':times pathname (win32--get-last-error)))
+        (unwind-protect
+             (when (zerop (win32--set-file-time handle nil
+                                                (sb-alien:addr access-time)
+                                                (sb-alien:addr write-time)))
+               (win32--operation-failure ':times pathname (win32--get-last-error)))
+          (win32--close-handle handle)))))
+  nil)
+
 
 ;;;; -- File information --
 
@@ -614,6 +828,22 @@ would carry an empty list and deny everyone, its creator included."
     (t
      ':failed)))
 
+(ls-compat::-> win32--non-directory-ancestor-p (pathname-designator) boolean)
+(defun win32--non-directory-ancestor-p (pathname)
+  "Return true only when a failed traversal has an observed non-directory ancestor."
+  (let* ((path   (uiop:ensure-absolute-pathname (pathname pathname) (uiop:getcwd)))
+         (parent (if (uiop:directory-pathname-p path)
+                     (uiop:pathname-parent-directory-pathname path)
+                     (uiop:pathname-directory-pathname path))))
+    (loop for ancestor = parent then (uiop:pathname-parent-directory-pathname ancestor)
+          while (rest (pathname-directory ancestor))
+          do (let ((attributes (win32--get-file-attributes (win32--native ancestor))))
+               (cond
+                 ((/= attributes *win32-invalid-file-attributes*)
+                  (return (not (logtest attributes *win32-file-attribute-directory*))))
+                 ((not (eq (win32--failure-reason (win32--get-last-error)) ':missing))
+                  (return nil)))))))
+
 (ls-compat::-> win32--operation-failure (keyword pathname-designator integer) nil)
 (defun win32--operation-failure (operation pathname code)
   "Signal FILE-OPERATION-FAILED for Windows error CODE raised by OPERATION."
@@ -621,7 +851,11 @@ would carry an empty list and deny everyone, its creator included."
          :operation operation
          :pathname  (pathname pathname)
          :message   (format nil "Windows error ~D" code)
-         :reason    (win32--failure-reason code)
+         :reason    (if (and (= code *win32-error-path-not-found*)
+                             (member operation '(:inspect :open :resolve))
+                             (win32--non-directory-ancestor-p pathname))
+                        ':not-directory
+                        (win32--failure-reason code))
          :code      code))
 
 (ls-compat::-> win32--handle-privacy (integer) (values boolean boolean boolean))
